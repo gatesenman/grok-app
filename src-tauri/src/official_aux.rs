@@ -1278,6 +1278,29 @@ pub fn merge_disallowed_tools_for_main(settings_tools: &[String]) -> Vec<String>
 /// Stable hook filenames under `{GROK_HOME}/hooks/` (agent-home when independent).
 pub const NATIVE_MEDIA_BLOCK_HOOK_FILE: &str = "grok-app-block-native-imagine.json";
 pub const NATIVE_MEDIA_BLOCK_HOOK_SCRIPT: &str = "grok-app-block-native-imagine.sh";
+pub const NATIVE_MEDIA_BLOCK_HOOK_CMD: &str = "grok-app-block-native-imagine.cmd";
+pub const NATIVE_MEDIA_BLOCK_HOOK_PY: &str = "grok-app-block-native-imagine.py";
+
+/// Hook `command` the CLI actually spawns. A bare `.sh` on Windows is opened
+/// by the file type's app or refused by PowerShell, so the hook times out and
+/// can stall the following tool call. Point at a `.cmd` there.
+pub fn native_media_block_hook_command() -> &'static str {
+    if cfg!(windows) {
+        NATIVE_MEDIA_BLOCK_HOOK_CMD
+    } else {
+        NATIVE_MEDIA_BLOCK_HOOK_SCRIPT
+    }
+}
+
+/// Managed hook files this App writes and, when inject is off, removes.
+pub fn native_media_block_hook_managed_names() -> &'static [&'static str] {
+    &[
+        NATIVE_MEDIA_BLOCK_HOOK_FILE,
+        NATIVE_MEDIA_BLOCK_HOOK_SCRIPT,
+        NATIVE_MEDIA_BLOCK_HOOK_CMD,
+        NATIVE_MEDIA_BLOCK_HOOK_PY,
+    ]
+}
 
 /// Deny reason when native Imagine tools fire on custom main.
 pub fn native_media_block_hook_reason() -> &'static str {
@@ -1289,31 +1312,29 @@ pub fn native_media_block_read_image_reason() -> &'static str {
     "read_file on image files is blocked on custom text-only main: tool results embed image_url and the relay API returns 400 (unknown variant image_url). Report the absolute path as plain text for the user/UI. Vision is already provided via Host vision or official-aux__vision_describe — do not re-open generated PNG/JPG/WebP."
 }
 
-/// Shell script body: inspect PreToolUse stdin; deny native Imagine + image read_file.
+/// Python body: inspect PreToolUse stdin; deny native Imagine + image read_file.
+///
+/// Grok pipes PreToolUse event JSON on the hook process stdin. The Unix `.sh`
+/// and Windows `.cmd` wrappers invoke this file, so a heredoc cannot steal
+/// stdin. Fail-open (exit 0, empty) if parse fails.
 #[allow(dead_code)]
-pub fn native_media_block_hook_script_body() -> String {
-    native_media_block_hook_script_body_with(true)
+pub fn native_media_block_hook_python_body() -> String {
+    native_media_block_hook_python_body_with(true)
 }
 
 /// Same hook; when `block_image_read` is false, vision-capable custom mains
 /// may `read_file` PNG/JPG (pixels already go out as `image_url`).
-pub fn native_media_block_hook_script_body_with(block_image_read: bool) -> String {
-    // Reasons embedded as Python triple-quoted constants (no shell env expansion).
+pub fn native_media_block_hook_python_body_with(block_image_read: bool) -> String {
+    // Reasons embedded as Python triple-quoted constants (no env expansion).
     let reason_imagine = native_media_block_hook_reason().replace('\\', "\\\\");
     let reason_read = native_media_block_read_image_reason().replace('\\', "\\\\");
     let block_flag = if block_image_read { "True" } else { "False" };
-    // Grok pipes PreToolUse event JSON on the hook process stdin.
-    // IMPORTANT: do not use `python3 <<'PY'` alone — that steals stdin for the
-    // script body and the event is lost. Save stdin to a temp file first.
-    // Fail-open (exit 0, empty) if python missing or parse fails.
     format!(
-        r#"#!/bin/sh
+        r#"#!/usr/bin/env python3
 # Managed by Grok App — do not edit; recreated on spawn when inject is on.
 # Denies: bare image_gen/image_edit/video tools; read_file of image extensions.
-f=$(mktemp 2>/dev/null) || exit 0
-cat >"$f" 2>/dev/null || {{ rm -f "$f"; exit 0; }}
-python3 - "$f" <<'PY'
-import json, os, sys
+import json
+import sys
 
 REASON_IMAGINE = r"""{reason_imagine}"""
 REASON_READ_IMAGE = r"""{reason_read}"""
@@ -1326,16 +1347,7 @@ def deny(reason: str) -> None:
 def allow() -> None:
     sys.exit(0)
 
-path = sys.argv[1] if len(sys.argv) > 1 else ""
-try:
-    with open(path, "r", encoding="utf-8") as fh:
-        raw = fh.read()
-finally:
-    try:
-        os.remove(path)
-    except Exception:
-        pass
-
+raw = sys.stdin.read() if not sys.stdin.closed else ""
 if not raw.strip():
     allow()
 try:
@@ -1374,8 +1386,39 @@ if BLOCK_IMAGE_READ and (
         deny(REASON_READ_IMAGE)
 
 allow()
-PY
 "#
+    )
+}
+
+/// Unix wrapper: run the sibling Python file; fail-open if python3 is missing.
+#[allow(dead_code)]
+pub fn native_media_block_hook_script_body() -> String {
+    format!(
+        r#"#!/bin/sh
+# Managed by Grok App — do not edit; recreated on spawn when inject is on.
+# Denies: bare image_gen/image_edit/video tools; read_file of image extensions.
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 0
+command -v python3 >/dev/null 2>&1 || exit 0
+python3 "$dir/{py}" || exit 0
+"#,
+        py = NATIVE_MEDIA_BLOCK_HOOK_PY
+    )
+}
+
+/// Windows wrapper: invoke the sibling Python file via `py`/`python`/`python3`.
+/// Always exits 0 if no interpreter is found (fail-open, no 5s hang).
+pub fn native_media_block_hook_cmd_body() -> String {
+    format!(
+        "@echo off\r\n\
+         setlocal EnableExtensions\r\n\
+         REM Managed by Grok App — do not edit; recreated on spawn when inject is on.\r\n\
+         set \"PY=%~dp0{py}\"\r\n\
+         if not exist \"%PY%\" exit /b 0\r\n\
+         where py >nul 2>&1 && (py -3 \"%PY%\" & exit /b 0)\r\n\
+         where python >nul 2>&1 && (python \"%PY%\" & exit /b 0)\r\n\
+         where python3 >nul 2>&1 && (python3 \"%PY%\" & exit /b 0)\r\n\
+         exit /b 0\r\n",
+        py = NATIVE_MEDIA_BLOCK_HOOK_PY
     )
 }
 
@@ -1385,13 +1428,18 @@ PY
 /// `command` is relative to the hook JSON file (Grok resolves relative paths).
 /// Matcher is broad; the script decides allow vs deny from stdin toolName/input.
 pub fn native_media_block_hook_json() -> String {
+    native_media_block_hook_json_with_command(native_media_block_hook_command())
+}
+
+/// Same JSON with an explicit hook command (used by tests for both platforms).
+pub fn native_media_block_hook_json_with_command(command: &str) -> String {
     let doc = serde_json::json!({
         "hooks": {
             "PreToolUse": [{
                 "matcher": "^(image_gen|image_edit|image_to_video|reference_to_video|read_file|Read|NotebookRead)$",
                 "hooks": [{
                     "type": "command",
-                    "command": NATIVE_MEDIA_BLOCK_HOOK_SCRIPT,
+                    "command": command,
                     "timeout": 5
                 }]
             }]
@@ -1412,9 +1460,78 @@ fn current_main_is_text_only() -> bool {
     crate::models_aux::main_is_text_only(&text, &list)
 }
 
+fn write_if_changed(path: &std::path::Path, body: &str) -> Result<bool, String> {
+    let need = match fs::read_to_string(path) {
+        Ok(existing) => existing != body,
+        Err(_) => true,
+    };
+    if need {
+        fs::write(path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    Ok(need)
+}
+
+/// Write or remove the managed native-Imagine hook files under `hooks_dir`.
+///
+/// Always writes the Python logic plus both Unix and Windows wrappers, so a
+/// hook directory copied between OSes stays executable. The JSON `command`
+/// is the current platform's wrapper.
+pub fn write_native_media_block_hook_files(
+    hooks_dir: &std::path::Path,
+    enabled: bool,
+    block_image_read: bool,
+) -> Result<(), String> {
+    if enabled {
+        fs::create_dir_all(hooks_dir).map_err(|e| format!("create agent hooks dir: {e}"))?;
+        let json_body = native_media_block_hook_json();
+        let py_body = native_media_block_hook_python_body_with(block_image_read);
+        let sh_body = native_media_block_hook_script_body();
+        let cmd_body = native_media_block_hook_cmd_body();
+        let json_path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_FILE);
+        let py_path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_PY);
+        let sh_path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_SCRIPT);
+        let cmd_path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_CMD);
+        let changed = write_if_changed(&json_path, &json_body)?
+            | write_if_changed(&py_path, &py_body)?
+            | write_if_changed(&sh_path, &sh_body)?
+            | write_if_changed(&cmd_path, &cmd_body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&sh_path, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&py_path, fs::Permissions::from_mode(0o755));
+        }
+        if changed {
+            tracing::info!(
+                target: "official_aux",
+                path = %json_path.display(),
+                command = native_media_block_hook_command(),
+                "installed PreToolUse hook to block native Imagine on custom main"
+            );
+        }
+    } else {
+        let mut removed = false;
+        for name in native_media_block_hook_managed_names() {
+            let path = hooks_dir.join(name);
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+                removed = true;
+            }
+        }
+        if removed {
+            tracing::info!(
+                target: "official_aux",
+                path = %hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_FILE).display(),
+                "removed native Imagine block hook (inject off / official route)"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Install or remove the native-Imagine block hook under agent GROK_HOME.
 ///
-/// When `enabled` (custom + inject): write `{home}/hooks/grok-app-block-native-imagine.{json,sh}`.
+/// When `enabled` (custom + inject): write `{home}/hooks/grok-app-block-native-imagine.*`.
 /// When disabled: remove those managed files only (never touch user hooks).
 pub fn sync_native_media_block_hook(session_data_mode: &str, enabled: bool) -> Result<(), String> {
     if session_data_mode == "shared" {
@@ -1423,56 +1540,7 @@ pub fn sync_native_media_block_hook(session_data_mode: &str, enabled: bool) -> R
     }
     let home = crate::paths::resolve_agent_grok_home(session_data_mode);
     let hooks_dir = home.join("hooks");
-    let path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_FILE);
-    let script_path = hooks_dir.join(NATIVE_MEDIA_BLOCK_HOOK_SCRIPT);
-    if enabled {
-        fs::create_dir_all(&hooks_dir).map_err(|e| format!("create agent hooks dir: {e}"))?;
-        let body = native_media_block_hook_json();
-        let block_image_read = current_main_is_text_only();
-        let script = native_media_block_hook_script_body_with(block_image_read);
-        let need_json = match fs::read_to_string(&path) {
-            Ok(existing) => existing != body,
-            Err(_) => true,
-        };
-        let need_script = match fs::read_to_string(&script_path) {
-            Ok(existing) => existing != script,
-            Err(_) => true,
-        };
-        if need_json {
-            fs::write(&path, body).map_err(|e| format!("write native media block hook: {e}"))?;
-        }
-        if need_script {
-            fs::write(&script_path, script)
-                .map_err(|e| format!("write native media block script: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755));
-            }
-        }
-        if need_json || need_script {
-            tracing::info!(
-                target: "official_aux",
-                path = %path.display(),
-                "installed PreToolUse hook to block native Imagine on custom main"
-            );
-        }
-    } else {
-        if path.is_file() {
-            let _ = fs::remove_file(&path);
-        }
-        if script_path.is_file() {
-            let _ = fs::remove_file(&script_path);
-        }
-        if !path.exists() {
-            tracing::info!(
-                target: "official_aux",
-                path = %path.display(),
-                "removed native Imagine block hook (inject off / official route)"
-            );
-        }
-    }
-    Ok(())
+    write_native_media_block_hook_files(&hooks_dir, enabled, current_main_is_text_only())
 }
 
 /// Sync hook based on current inject gate (spawn / settings path).
@@ -2523,6 +2591,53 @@ A UI screenshot.
         assert!(natives.contains(&"reference_to_video"));
     }
 
+    fn hook_cmd(raw: &str) -> String {
+        let v: serde_json::Value = serde_json::from_str(raw).expect("hook json");
+        v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn run_hook_python(block_image_read: bool, event: &str) -> (i32, String, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "grok-app-hook-py-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let py_path = dir.join(NATIVE_MEDIA_BLOCK_HOOK_PY);
+        std::fs::write(
+            &py_path,
+            native_media_block_hook_python_body_with(block_image_read),
+        )
+        .unwrap();
+        let output = std::process::Command::new("python3")
+            .arg(&py_path)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(stdin) = child.stdin.as_mut() {
+                    stdin.write_all(event.as_bytes())?;
+                }
+                child.wait_with_output()
+            })
+            .expect("python3 hook");
+        let _ = std::fs::remove_dir_all(&dir);
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
     #[test]
     fn native_media_block_hook_json_is_valid_and_targets_imagine_tools() {
         let raw = native_media_block_hook_json();
@@ -2533,21 +2648,118 @@ A UI screenshot.
         assert!(matcher.contains("image_gen"));
         assert!(matcher.contains("image_to_video"));
         assert!(matcher.contains("read_file"));
-        let cmd = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap_or("");
-        assert_eq!(cmd, NATIVE_MEDIA_BLOCK_HOOK_SCRIPT);
+        assert_eq!(hook_cmd(&raw), native_media_block_hook_command());
+        let win = native_media_block_hook_json_with_command(NATIVE_MEDIA_BLOCK_HOOK_CMD);
+        assert_eq!(hook_cmd(&win), NATIVE_MEDIA_BLOCK_HOOK_CMD);
+        let unix = native_media_block_hook_json_with_command(NATIVE_MEDIA_BLOCK_HOOK_SCRIPT);
+        assert_eq!(hook_cmd(&unix), NATIVE_MEDIA_BLOCK_HOOK_SCRIPT);
+
         let script = native_media_block_hook_script_body();
-        assert!(script.contains("decision"));
-        assert!(script.contains("deny"));
-        assert!(script.contains("official-aux__image_gen"));
-        assert!(script.contains("read_file"));
+        assert!(script.contains(NATIVE_MEDIA_BLOCK_HOOK_PY));
+        assert!(script.contains("python3"));
+        assert!(script.contains("exit 0"));
+
+        let cmd = native_media_block_hook_cmd_body();
+        assert!(cmd.contains(NATIVE_MEDIA_BLOCK_HOOK_PY));
+        assert!(cmd.contains("py -3"));
+        assert!(cmd.contains("python3"));
+        assert!(cmd.contains("exit /b 0"));
+        // CRLF so cmd.exe parses the file as a Windows batch script.
+        assert!(cmd.contains("\r\n"));
+
+        let py = native_media_block_hook_python_body();
+        assert!(py.contains("decision"));
+        assert!(py.contains("deny"));
+        assert!(py.contains("official-aux__image_gen"));
+        assert!(py.contains("read_file"));
         assert!(native_media_block_hook_reason().contains("blocked"));
         assert!(native_media_block_read_image_reason().contains("image_url"));
-        let vision = native_media_block_hook_script_body_with(false);
+        let vision = native_media_block_hook_python_body_with(false);
         assert!(vision.contains("BLOCK_IMAGE_READ = False"));
-        let text_only = native_media_block_hook_script_body_with(true);
+        let text_only = native_media_block_hook_python_body_with(true);
         assert!(text_only.contains("BLOCK_IMAGE_READ = True"));
+    }
+
+    #[test]
+    fn native_media_block_hook_python_denies_imagine_and_image_reads() {
+        let (code, out, err) = run_hook_python(
+            true,
+            r#"{"toolName":"image_gen","toolInput":{"prompt":"cat"}}"#,
+        );
+        assert_eq!(code, 0, "stderr={err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).expect("deny json");
+        assert_eq!(v["decision"], "deny");
+        assert!(v["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("official-aux__image_gen"));
+
+        let (code, out, err) = run_hook_python(
+            true,
+            r#"{"toolName":"read_file","toolInput":{"target_file":"C:\\Users\\a\\out.PNG"}}"#,
+        );
+        assert_eq!(code, 0, "stderr={err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).expect("deny json");
+        assert_eq!(v["decision"], "deny");
+        assert!(v["reason"].as_str().unwrap_or("").contains("image_url"));
+
+        let (code, out, err) = run_hook_python(
+            false,
+            r#"{"toolName":"read_file","toolInput":{"target_file":"/tmp/out.png"}}"#,
+        );
+        assert_eq!(code, 0, "stderr={err}");
+        assert!(
+            out.trim().is_empty(),
+            "vision main must allow image read, got {out}"
+        );
+
+        let (code, out, err) = run_hook_python(
+            true,
+            r#"{"toolName":"read_file","toolInput":{"target_file":"MEMORY.md"}}"#,
+        );
+        assert_eq!(code, 0, "stderr={err}");
+        assert!(out.trim().is_empty(), "text read must allow, got {out}");
+
+        let (code, out, err) = run_hook_python(true, "not-json");
+        assert_eq!(code, 0, "stderr={err}");
+        assert!(
+            out.trim().is_empty(),
+            "parse failure must fail-open, got {out}"
+        );
+    }
+
+    #[test]
+    fn write_native_media_block_hook_files_installs_and_removes_wrappers() {
+        let dir = std::env::temp_dir().join(format!(
+            "grok-app-hook-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_native_media_block_hook_files(&dir, true, true).expect("install");
+        let json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(NATIVE_MEDIA_BLOCK_HOOK_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            json["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            native_media_block_hook_command()
+        );
+        for name in native_media_block_hook_managed_names() {
+            assert!(dir.join(name).is_file(), "missing {name}");
+        }
+        // A stale leftover from an older App version is also removed on disable.
+        let stale = dir.join("user-not-managed.sh");
+        std::fs::write(&stale, "keep\n").unwrap();
+        write_native_media_block_hook_files(&dir, false, true).expect("remove");
+        for name in native_media_block_hook_managed_names() {
+            assert!(!dir.join(name).exists(), "leftover {name}");
+        }
+        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "keep\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
